@@ -5,34 +5,53 @@ export default function Login({ onLogin }) {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
-
   const [busy, setBusy] = useState(false);
 
-  const submit = async (e) => {
-    e.preventDefault();
+  const submit = async (event) => {
+    event.preventDefault();
     setBusy(true);
     setError("");
     try {
-      await api.login(username, password);
-      onLogin();
+      const user = await api.login(username, password);
+      onLogin(user);
     } catch (err) {
-      setError(err.message === "Failed to fetch" ? "Cannot reach the server." : err.message);
+      setError(err.message);
       setBusy(false);
     }
   };
 
   return (
-    <form className="card login" onSubmit={submit}>
-      <h2>Log in</h2>
-      {error && <p className="error">{error}</p>}
-      <label>Username
-        <input required autoComplete="username" value={username} onChange={(e) => setUsername(e.target.value)} />
-      </label>
-      <label>Password
-        <input required type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} />
-      </label>
-      <button className="primary" disabled={busy}>Log in</button>
-    </form>
+    <main>
+      <form className="card login" onSubmit={submit}>
+        <h1>Log in</h1>
+        {error && (
+          <p className="error" role="alert">
+            {error}
+          </p>
+        )}
+        <label>
+          Username
+          <input
+            required
+            autoComplete="username"
+            value={username}
+            onChange={(e) => setUsername(e.target.value)}
+          />
+        </label>
+        <label>
+          Password
+          <input
+            required
+            type="password"
+            autoComplete="current-password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+          />
+        </label>
+        <button className="primary" disabled={busy}>
+          {busy ? "Logging in..." : "Log in"}
+        </button>
+      </form>
+    </main>
   );
 }
- 

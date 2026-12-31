@@ -1,3 +1,9 @@
-Django>=5.2,<5.3
-djangorestframework
-django-cors-headers
+Django==5.2.20
+djangorestframework==3.18.3
+django-cors-headers==4.9.0
+
+# Production packages (install when deploying online):
+# gunicorn
+# psycopg[binary]
+# whitenoise
+# redis  # only if using REDIS_URL

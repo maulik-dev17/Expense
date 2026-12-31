@@ -1,17 +1,28 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
+
+function canUseWebGL() {
+  try {
+    const canvas = document.createElement("canvas");
+    return Boolean(window.WebGLRenderingContext && (canvas.getContext("webgl2") || canvas.getContext("webgl")));
+  } catch {
+    return false;
+  }
+}
 
 // 3D bar chart: one bar per category
 export default function Scene({ data, colors }) {
   const box = useRef(null);
+  const [webglError] = useState(() => !canUseWebGL());
 
   useEffect(() => {
     const el = box.current;
+    if (!el || webglError) return;
+
     let renderer;
     try {
       renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
     } catch {
-      el.textContent = "3D is not supported on this device.";
       return;
     }
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -43,6 +54,7 @@ export default function Scene({ data, colors }) {
 
     const resize = () => {
       const { clientWidth: w, clientHeight: h } = el;
+      if (!w || !h) return;
       renderer.setSize(w, h);
       camera.aspect = w / h;
       camera.fov = w < 500 ? 55 : 40; // fit narrow phones
@@ -52,21 +64,44 @@ export default function Scene({ data, colors }) {
     const observer = new ResizeObserver(resize);
     observer.observe(el);
 
-    if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    const prefersReducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const startLoop = () => {
+      if (prefersReducedMotion || document.hidden) return;
       renderer.setAnimationLoop((t) => {
         chart.rotation.y = Math.sin(t / 2500) * 0.5;
         renderer.render(scene, camera);
       });
-    }
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) renderer.setAnimationLoop(null);
+      else startLoop();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    startLoop();
 
     return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       observer.disconnect();
       renderer.setAnimationLoop(null);
-      chart.traverse((o) => { o.geometry?.dispose(); o.material?.dispose?.(); });
+      chart.traverse((obj) => {
+        obj.geometry?.dispose();
+        obj.material?.dispose?.();
+      });
       renderer.dispose();
       renderer.domElement.remove();
     };
-  }, [data, colors]);
+  }, [data, colors, webglError]);
 
-  return <div ref={box} className="scene" role="img" aria-label="3D chart of spending by category. Amounts are listed below." />;
+  if (webglError) {
+    return <p className="scene">3D is not supported on this device.</p>;
+  }
+
+  return (
+    <div
+      ref={box}
+      className="scene"
+      role="img"
+      aria-label="3D chart of spending by category. Amounts are listed below."
+    />
+  );
 }

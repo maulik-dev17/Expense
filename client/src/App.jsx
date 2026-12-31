@@ -1,337 +1,418 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
 import { ToastContainer, toast } from "react-toastify";
 import * as api from "./api";
 import Login from "./Login";
+import Manager from "./components/Manager";
+import Overview from "./components/Overview";
+import Transactions from "./components/Transactions";
+import TransactionForm from "./components/TransactionForm";
+import {
+  buildCategoryColors,
+  DEFAULT_EXPENSE_CATEGORIES,
+  DEFAULT_INCOME_CATEGORIES,
+  DEFAULT_METHODS,
+} from "./constants";
+import { daysAgo, emptyTransaction, formatCurrency, groupTotals, isoDate, sumAmounts } from "./utils";
 import "react-toastify/dist/ReactToastify.css";
 import "./App.css";
 
 gsap.registerPlugin(useGSAP);
-const Scene = lazy(() => import("./Scene"));
-const PALETTE = ["#f59e0b", "#06b6d4", "#ec4899", "#8b5cf6", "#22c55e", "#3b82f6", "#f43f5e", "#94a3b8"];
-const CATEGORIES = ["Food", "Travel", "Shopping", "Bills", "Health", "Education", "Entertainment", "Other"];
-const INCOME = ["Salary", "Other income"];
-const COLORS = Object.fromEntries(CATEGORIES.map((c, i) => [c, PALETTE[i]]));
-const METHODS = ["UPI", "Cash", "Card", "Bank transfer"];
-const iso = (d) => new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
-const daysAgo = (n) => { const d = new Date(); d.setDate(d.getDate() - n); return iso(d); };
-const money = (n) => "₹" + n.toLocaleString("en-IN", { maximumFractionDigits: 2 });
-const sum = (list) => list.reduce((t, e) => t + Math.round(e.amount * 100), 0) / 100;
-const blank = () => ({ kind: "expense", account: "", title: "", amount: "", category: "Food", date: daysAgo(0), payment_method: "UPI", description: "" });
-
-function group(list, keyOf) {
-  const out = {};
-  list.forEach((e) => (out[keyOf(e)] ||= []).push(e));
-  return Object.entries(out).map(([label, items]) => [label, sum(items)]);
-}
-
-function Bars({ data }) {
-  const max = Math.max(1, ...data.map(([, v]) => v));
-  if (!data.length) return <p>No spending this month.</p>;
-  return (
-    <ul className="bars">
-      {data.map(([label, value]) => (
-        <li key={label}>
-          <span>{label}</span>
-          <div><i style={{ width: `${(value / max) * 100}%`, background: COLORS[label] }} /></div>
-          <b>{money(value)}</b>
-        </li>
-      ))}
-    </ul>
-  );
-}
-
-// Add, edit and delete for accounts, goals and budgets
-function Manager({ title, path, items, fields, run, children }) {
-  const [draft, setDraft] = useState({});
-  const submit = async (e) => {
-    e.preventDefault();
-    if (await run(() => api.save(path, draft.id, draft), "Saved")) setDraft({});
-  };
-  return (
-    <section className="card">
-      <h2>{title}</h2>
-      <ul className="rows">
-        {items.map((item) => (
-          <li key={item.id}>
-            <div className="grow">{children(item)}</div>
-            <button onClick={() => setDraft(item)}>Edit</button>
-            <button className="danger" onClick={() => window.confirm("Delete this?") && run(() => api.remove(path, item.id), "Deleted")}>Delete</button>
-          </li>
-        ))}
-      </ul>
-      <form onSubmit={submit}>
-        {fields.map(([name, label, options]) => (
-          <label key={name}>{label}
-            {options ? (
-              <select required value={draft[name] ?? ""} onChange={(e) => setDraft({ ...draft, [name]: e.target.value })}>
-                <option value="">Choose</option>
-                {options.map((o) => <option key={o}>{o}</option>)}
-              </select>
-            ) : (
-              <input required value={draft[name] ?? ""} type={name === "name" ? "text" : "number"} step="0.01"
-                onChange={(e) => setDraft({ ...draft, [name]: e.target.value })} />
-            )}
-          </label>
-        ))}
-        <button className="primary">{draft.id ? "Save changes" : "Add"}</button>
-        {draft.id && <button type="button" onClick={() => setDraft({})}>Cancel</button>}
-      </form>
-    </section>
-  );
-}
-
-const Meter = ({ value, max }) => (
-  <div className={value > max ? "meter over" : "meter"}><i style={{ width: `${Math.min(100, (value / max) * 100)}%` }} /></div>
-);
 
 export default function App() {
-  const [inside, setInside] = useState(!!sessionStorage.getItem("token"));
-  const logout = async () => {
+  const [isLoggedIn, setIsLoggedIn] = useState(Boolean(sessionStorage.getItem("token")));
+  const [currentUser, setCurrentUser] = useState(null);
+
+  const handleUnauthorized = useCallback(() => {
+    setIsLoggedIn(false);
+    setCurrentUser(null);
+    toast.error("Session expired. Please log in again.");
+  }, []);
+
+  useEffect(() => {
+    api.setUnauthorizedHandler(handleUnauthorized);
+    return () => api.setUnauthorizedHandler(null);
+  }, [handleUnauthorized]);
+
+  const handleLogin = (user) => {
+    setCurrentUser(user);
+    setIsLoggedIn(true);
+    toast.success("Welcome back");
+  };
+
+  const handleLogout = async () => {
     await api.logout().catch(() => {});
-    setInside(false);
+    setCurrentUser(null);
+    setIsLoggedIn(false);
     toast.info("Logged out");
   };
+
   return (
     <>
-      {inside ? <Tracker onLogout={logout} />
-        : <Login onLogin={() => { setInside(true); toast.success("Welcome back"); }} />}
+      {isLoggedIn ? (
+        <Tracker initialUser={currentUser} onLogout={handleLogout} />
+      ) : (
+        <Login onLogin={handleLogin} />
+      )}
       <ToastContainer position="top-center" autoClose={2500} theme="colored" />
     </>
   );
 }
 
-function Tracker({ onLogout }) {
-  const [data, setData] = useState({ expenses: [], accounts: [], goals: [], budgets: [] });
+function Tracker({ initialUser, onLogout }) {
+  const [user, setUser] = useState(initialUser);
+  const [meta, setMeta] = useState({
+    expense_categories: DEFAULT_EXPENSE_CATEGORIES,
+    income_categories: DEFAULT_INCOME_CATEGORIES,
+    payment_methods: DEFAULT_METHODS,
+  });
+  const [records, setRecords] = useState({ expenses: [], accounts: [], goals: [], budgets: [] });
   const [tab, setTab] = useState("Overview");
-  const [form, setForm] = useState(blank);
-  const [id, setId] = useState(null);
-  const [from, setFrom] = useState(daysAgo(30));
-  const [to, setTo] = useState(daysAgo(0));
+  const [form, setForm] = useState(() => emptyTransaction());
+  const [editingId, setEditingId] = useState(null);
+  const [from, setFrom] = useState(() => daysAgo(30));
+  const [to, setTo] = useState(() => daysAgo(0));
   const [search, setSearch] = useState("");
+  const [kindFilter, setKindFilter] = useState("");
+  const [categoryFilter, setCategoryFilter] = useState("");
+  const [methodFilter, setMethodFilter] = useState("");
   const [flow, setFlow] = useState("expense");
   const [range, setRange] = useState("Days");
-  const [three, setThree] = useState(false);
+  const [show3D, setShow3D] = useState(false);
   const [busy, setBusy] = useState(true);
-  const page = useRef(null);
+  const [initialLoading, setInitialLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
+  const pageRef = useRef(null);
 
-  const load = async () => {
-    const [expenses, accounts, goals, budgets] = await Promise.all(
-      ["expenses", "accounts", "goals", "budgets"].map(api.list));
-    setData({ expenses, accounts, goals, budgets });
-  };
-  const run = async (action, done) => {
+  const isAdmin = Boolean(user?.is_admin);
+  const expenseCategories = meta.expense_categories;
+  const incomeCategories = meta.income_categories;
+  const allCategories = useMemo(
+    () => [...expenseCategories, ...incomeCategories],
+    [expenseCategories, incomeCategories]
+  );
+  const methods = meta.payment_methods;
+  const colors = useMemo(() => buildCategoryColors(expenseCategories), [expenseCategories]);
+
+  const loadData = useCallback(async (signal) => {
+    const [meData, metaData, expenses, accounts, goals, budgets] = await Promise.all([
+      api.getMe(signal),
+      api.getMeta(signal),
+      api.list("expenses", signal),
+      api.list("accounts", signal),
+      api.list("goals", signal),
+      api.list("budgets", signal),
+    ]);
+    setUser(meData);
+    setMeta(metaData);
+    setRecords({ expenses, accounts, goals, budgets });
+    setLoadError("");
+  }, []);
+
+  const refreshData = useCallback(async () => {
+    setBusy(true);
+    try {
+      await loadData();
+    } catch (err) {
+      if (err?.name !== "AbortError") {
+        setLoadError(err.message);
+        toast.error(err.message);
+      }
+    } finally {
+      setBusy(false);
+      setInitialLoading(false);
+    }
+  }, [loadData]);
+
+  const runAction = async (action, doneMessage) => {
     setBusy(true);
     try {
       await action();
-      await load();
-      toast.success(done);
+      await loadData();
+      toast.success(doneMessage);
       return true;
-    } catch (e) {
-      toast.error(e.message);
+    } catch (err) {
+      if (err?.name !== "AbortError") toast.error(err.message);
       return false;
     } finally {
       setBusy(false);
     }
   };
-  useEffect(() => {
-    Promise.resolve().then(load).catch((e) => toast.error(e.message)).finally(() => setBusy(false));
-  }, []);
 
-  useGSAP(() => {
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-    gsap.from(".card", { y: 28, autoAlpha: 0, stagger: 0.06, duration: 0.5, ease: "power3.out", clearProps: "all" });
-  }, { scope: page, dependencies: [tab], revertOnUpdate: true });
+  useEffect(() => {
+    const controller = new AbortController();
+    Promise.resolve()
+      .then(() => loadData(controller.signal))
+      .catch((err) => {
+        if (err?.name !== "AbortError") {
+          setLoadError(err.message);
+          toast.error(err.message);
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setBusy(false);
+          setInitialLoading(false);
+        }
+      });
+    return () => controller.abort();
+  }, [loadData]);
+
+  useGSAP(
+    () => {
+      if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+      gsap.from(".card", { y: 28, autoAlpha: 0, stagger: 0.06, duration: 0.5, ease: "power3.out", clearProps: "all" });
+    },
+    { scope: pageRef, dependencies: [tab], revertOnUpdate: true }
+  );
 
   const today = daysAgo(0);
   const thisMonth = today.slice(0, 7);
-  const last = new Date();
-  last.setDate(0); // last day of the previous month
-  const inMonth = (month, kind) => data.expenses.filter((e) => e.kind === kind && e.date.startsWith(month));
-  const spent = sum(inMonth(thisMonth, "expense"));
-  const earned = sum(inMonth(thisMonth, "income"));
-  const before = sum(inMonth(iso(last).slice(0, 7), "expense"));
-  const balance = data.accounts.reduce((t, a) => t + Number(a.balance), 0);
+  const lastMonthDate = new Date();
+  lastMonthDate.setDate(0); // last day of the previous month
+  const lastMonth = isoDate(lastMonthDate).slice(0, 7);
 
-  const categories = useMemo(() => group(
-    data.expenses.filter((e) => e.kind === "expense" && e.date.startsWith(daysAgo(0).slice(0, 7))),
-    (e) => e.category).sort((a, b) => b[1] - a[1]), [data]);
+  const inPeriod = (prefix, kind) =>
+    records.expenses.filter((item) => item.kind === kind && item.date.startsWith(prefix));
+  const spent = sumAmounts(inPeriod(thisMonth, "expense"));
+  const earned = sumAmounts(inPeriod(thisMonth, "income"));
+  const lastMonthSpent = sumAmounts(inPeriod(lastMonth, "expense"));
+  const accountsBalance = records.accounts.reduce((total, acc) => total + Number(acc.balance), 0);
+  const unassignedCount = records.expenses.filter((item) => item.account === null).length;
+
+  const categories = groupTotals(
+    records.expenses.filter((item) => item.kind === "expense" && item.date.startsWith(thisMonth)),
+    (item) => item.category
+  ).sort((a, b) => b[1] - a[1]);
 
   const points = Array.from({ length: range === "Days" ? 14 : 6 }, (_, i) => {
     if (range === "Days") return daysAgo(13 - i);
-    const d = new Date();
-    d.setDate(1);
-    d.setMonth(d.getMonth() - 5 + i);
-    return iso(d).slice(0, 7);
-  }).map((key) => [key, sum(inMonth(key, flow))]);
-  const peak = Math.max(1, ...points.map(([, v]) => v));
+    const date = new Date();
+    date.setDate(1);
+    date.setMonth(date.getMonth() - 5 + i);
+    return isoDate(date).slice(0, 7);
+  }).map((key) => [key, sumAmounts(inPeriod(key, flow))]);
+  const peak = Math.max(1, ...points.map(([, value]) => value));
 
-  const donut = categories.map(([c, v], i) => {
-    const start = (categories.slice(0, i).reduce((t, [, x]) => t + x, 0) / spent) * 100;
-    return `${COLORS[c]} ${start}% ${start + (v / spent) * 100}%`;
-  }).join(", ");
+  const donut = categories
+    .map(([category, value], i) => {
+      const start = (categories.slice(0, i).reduce((total, [, val]) => total + val, 0) / spent) * 100;
+      return `${colors[category]} ${start}% ${start + (value / spent) * 100}%`;
+    })
+    .join(", ");
 
-  const shown = data.expenses.filter((e) => e.date >= from && e.date <= to &&
-    `${e.title} ${e.category}`.toLowerCase().includes(search.toLowerCase()));
-
-  const open = (e) => {
-    setId(e?.id ?? null);
-    setForm(e ? { ...e, account: e.account ?? "" } : { ...blank(), account: data.accounts[0]?.id ?? "" });
+  const openTransactionForm = (item) => {
+    if (!isAdmin) return;
+    setEditingId(item?.id ?? null);
+    setForm(
+      item
+        ? { ...item, account: item.account ?? "" }
+        : {
+            ...emptyTransaction(expenseCategories[0], methods[0]),
+            account: records.accounts[0]?.id ?? "",
+          }
+    );
     setTab("Add");
   };
-  const submit = async (event) => {
+
+  const handleDeleteTransaction = (item) => {
+    if (!isAdmin) return;
+    if (window.confirm(`Delete ${item.title}?`)) {
+      runAction(() => api.remove("expenses", item.id), "Deleted");
+    }
+  };
+
+  const handleTransactionSubmit = async (event) => {
     event.preventDefault();
-    if (await run(() => api.save("expenses", id, { ...form, account: form.account || null }), "Transaction saved")) {
+    const payload = { ...form, account: form.account || null };
+    if (await runAction(() => api.save("expenses", editingId, payload), "Transaction saved")) {
       if (form.date < from) setFrom(form.date);
+      if (form.date > to) setTo(form.date);
       setTab("Transactions");
     }
   };
-  const set = (name) => (e) => setForm({ ...form, [name]: e.target.value });
 
-  const rows = (list) => (
-    <ul className="rows">
-      {list.map((e) => (
-        <li key={e.id}>
-          <span className="dot" style={{ background: COLORS[e.category] || "#34d399" }} />
-          <div className="grow"><strong>{e.title}</strong><small>{e.date} · {e.category} · {e.payment_method}</small></div>
-          <b className={e.kind}>{e.kind === "income" ? "+" : "-"}{money(Number(e.amount))}</b>
-          <button onClick={() => open(e)}>Edit</button>
-          <button className="danger" disabled={busy}
-            onClick={() => window.confirm(`Delete ${e.title}?`) && run(() => api.remove("expenses", e.id), "Deleted")}>Delete</button>
-        </li>
-      ))}
-      {!list.length && <li>{busy ? "Loading..." : "No transactions yet."}</li>}
-    </ul>
-  );
-
-  const change = before ? Math.round(((spent - before) / before) * 100) : null;
+  const monthChange = lastMonthSpent ? Math.round(((spent - lastMonthSpent) / lastMonthSpent) * 100) : null;
+  const balanceNote = unassignedCount
+    ? `${records.accounts.length} account(s) · ${unassignedCount} unassigned`
+    : `${records.accounts.length} account(s)`;
   const cards = [
-    ["Total balance", money(balance), `${data.accounts.length} account(s)`],
-    ["Income this month", money(earned), `Saved ${money(earned - spent)}`],
-    ["Spent this month", money(spent), change === null ? "No data for last month" : `${change > 0 ? "▲" : "▼"} ${Math.abs(change)}% vs last month`],
-    ["Spent today", money(sum(data.expenses.filter((e) => e.kind === "expense" && e.date === today))), today],
+    ["Total balance", formatCurrency(accountsBalance), balanceNote],
+    ["Income this month", formatCurrency(earned), `Saved ${formatCurrency(earned - spent)}`],
+    [
+      "Spent this month",
+      formatCurrency(spent),
+      monthChange === null
+        ? "No data for last month"
+        : `${monthChange > 0 ? "▲" : "▼"} ${Math.abs(monthChange)}% vs last month`,
+    ],
+    ["Spent today", formatCurrency(sumAmounts(inPeriod(today, "expense"))), today],
   ];
 
+  const tabs = isAdmin ? ["Overview", "Transactions", "Planning", "Add"] : ["Overview", "Transactions", "Planning"];
+  const activeTab = !isAdmin && tab === "Add" ? "Overview" : tab;
+
   return (
-    <main ref={page}>
+    <main ref={pageRef}>
       <header>
-        <strong className="brand">My expenses</strong>
-        <nav>
-          {["Overview", "Transactions", "Planning", "Add"].map((t) => (
-            <button key={t} aria-current={tab === t ? "page" : undefined}
-              onClick={() => (t === "Add" ? open() : setTab(t))}>{t === "Add" ? "+ Add" : t}</button>
+        <h1 className="brand">My expenses</h1>
+        <nav aria-label="Main navigation">
+          {tabs.map((name) => (
+            <button
+              key={name}
+              aria-current={activeTab === name ? "page" : undefined}
+              onClick={() => (name === "Add" ? openTransactionForm() : setTab(name))}
+            >
+              {name === "Add" ? "+ Add" : name}
+            </button>
           ))}
         </nav>
         <button onClick={onLogout}>Log out</button>
       </header>
 
-      {tab === "Overview" && (
-        <div className="grid">
-          {cards.map(([label, value, note]) => (
-            <div className="card stat" key={label}>{label}<b>{value}</b><small>{note}</small></div>
-          ))}
-          <section className="card half">
-            <h2>Cash flow</h2>
-            <div className="chips">
-              {["expense", "income"].map((k) => <button key={k} aria-pressed={flow === k} onClick={() => setFlow(k)}>{k}</button>)}
-              {["Days", "Months"].map((k) => <button key={k} aria-pressed={range === k} onClick={() => setRange(k)}>{k}</button>)}
-            </div>
-            <div className="columns">
-              {points.map(([key, v]) => (
-                <button key={key} title={`${key}: ${money(v)}`} aria-label={`${key}: ${money(v)}`} onClick={() => toast.info(`${key}: ${money(v)}`)}>
-                  <i style={{ height: `${(v / peak) * 100}%` }} />
-                  <small>{range === "Days" ? key.slice(8) : key.slice(5)}</small>
-                </button>
-              ))}
-            </div>
-          </section>
-          <section className="card half">
-            <h2>Spending this month</h2>
-            <div className="chips"><button aria-pressed={three} onClick={() => setThree(!three)}>3D view</button></div>
-            {three && categories.length > 0 ? (
-              <Suspense fallback={<p>Loading...</p>}><Scene data={categories} colors={COLORS} /></Suspense>
-            ) : (
-              <div className="donut" style={{ background: `conic-gradient(${donut || "#2a2f3a 0 100%"})` }}>
-                <span>Top category<b>{categories[0]?.[0] ?? "None"}</b></span>
-              </div>
-            )}
-            <Bars data={categories} />
-          </section>
-          <section className="card half"><h2>Recent transactions</h2>{rows(data.expenses.slice(0, 5))}</section>
-          <section className="card half">
-            <h2>Goals and budgets</h2>
-            {data.goals.map((g) => (
-              <div key={g.id}>{g.name}: {money(+g.saved)} of {money(+g.target)}<Meter value={+g.saved} max={+g.target} /></div>
-            ))}
-            {data.budgets.map((b) => {
-              const used = categories.find(([c]) => c === b.category)?.[1] ?? 0;
-              return <div key={b.id}>{b.category}: {money(used)} of {money(+b.limit)}<Meter value={used} max={+b.limit} /></div>;
-            })}
-            {!data.goals.length && !data.budgets.length && <p>Add them in Planning.</p>}
-          </section>
-        </div>
-      )}
-
-      {tab === "Transactions" && (
+      {loadError && !records.expenses.length && !records.accounts.length && (
         <section className="card">
-          <div className="filters">
-            <label>From<input type="date" value={from} onChange={(e) => setFrom(e.target.value)} /></label>
-            <label>To<input type="date" value={to} onChange={(e) => setTo(e.target.value)} /></label>
-            <label>Search<input value={search} placeholder="Title or category" onChange={(e) => setSearch(e.target.value)} /></label>
-          </div>
-          <h2>Spent {money(sum(shown.filter((e) => e.kind === "expense")))} · Received {money(sum(shown.filter((e) => e.kind === "income")))}</h2>
-          {rows(shown)}
+          <p className="error" role="alert">
+            {loadError}
+          </p>
+          <button className="primary" disabled={busy} onClick={refreshData}>
+            Retry
+          </button>
         </section>
       )}
 
-      {tab === "Planning" && (
+      {activeTab === "Overview" && (
+        <Overview
+          cards={cards}
+          flow={flow}
+          setFlow={setFlow}
+          range={range}
+          setRange={setRange}
+          points={points}
+          peak={peak}
+          show3D={show3D}
+          setShow3D={setShow3D}
+          categories={categories}
+          donut={donut}
+          colors={colors}
+          recent={records.expenses.slice(0, 5)}
+          goals={records.goals}
+          budgets={records.budgets}
+          busy={busy}
+          initialLoading={initialLoading}
+          isAdmin={isAdmin}
+          onEdit={openTransactionForm}
+          onDelete={handleDeleteTransaction}
+        />
+      )}
+
+      {activeTab === "Transactions" && (
+        <Transactions
+          expenses={records.expenses}
+          from={from}
+          setFrom={setFrom}
+          to={to}
+          setTo={setTo}
+          search={search}
+          setSearch={setSearch}
+          kindFilter={kindFilter}
+          setKindFilter={setKindFilter}
+          categoryFilter={categoryFilter}
+          setCategoryFilter={setCategoryFilter}
+          methodFilter={methodFilter}
+          setMethodFilter={setMethodFilter}
+          allCategories={allCategories}
+          methods={methods}
+          colors={colors}
+          busy={busy}
+          isAdmin={isAdmin}
+          onEdit={openTransactionForm}
+          onDelete={handleDeleteTransaction}
+        />
+      )}
+
+      {activeTab === "Planning" && (
         <div className="grid">
-          <Manager title="Accounts" path="accounts" items={data.accounts} run={run}
-            fields={[["name", "Name"], ["opening_balance", "Opening balance (₹)"]]}>
-            {(a) => <>{a.name}<b> {money(+a.balance)}</b></>}
+          <Manager
+            title="Accounts"
+            path="accounts"
+            items={records.accounts}
+            runAction={runAction}
+            busy={busy}
+            isAdmin={isAdmin}
+            emptyText="No accounts yet."
+            fields={[
+              ["name", "Name", null, { maxLength: 50 }],
+              ["opening_balance", "Opening balance (₹)"],
+            ]}
+          >
+            {(acc) => (
+              <>
+                {acc.name}
+                <b> {formatCurrency(acc.balance)}</b>
+              </>
+            )}
           </Manager>
-          <Manager title="Savings goals" path="goals" items={data.goals} run={run}
-            fields={[["name", "Name"], ["target", "Target (₹)"], ["saved", "Saved so far (₹)"]]}>
-            {(g) => <>{g.name}<small>{money(+g.saved)} of {money(+g.target)}</small></>}
+          <Manager
+            title="Savings goals"
+            path="goals"
+            items={records.goals}
+            runAction={runAction}
+            busy={busy}
+            isAdmin={isAdmin}
+            emptyText="No goals yet."
+            fields={[
+              ["name", "Name", null, { maxLength: 50 }],
+              ["target", "Target (₹)", null, { min: "1" }],
+              ["saved", "Saved so far (₹)", null, { min: "0" }],
+            ]}
+          >
+            {(goal) => (
+              <>
+                {goal.name}
+                <small>
+                  {formatCurrency(goal.saved)} of {formatCurrency(goal.target)}
+                </small>
+              </>
+            )}
           </Manager>
-          <Manager title="Monthly budgets" path="budgets" items={data.budgets} run={run}
-            fields={[["category", "Category", CATEGORIES], ["limit", "Limit (₹)"]]}>
-            {(b) => <>{b.category}<small>{money(+b.limit)} a month</small></>}
+          <Manager
+            title="Monthly budgets"
+            path="budgets"
+            items={records.budgets}
+            runAction={runAction}
+            busy={busy}
+            isAdmin={isAdmin}
+            emptyText="No budgets yet."
+            fields={[
+              ["category", "Category", expenseCategories],
+              ["limit", "Limit (₹)", null, { min: "1" }],
+            ]}
+          >
+            {(budget) => (
+              <>
+                {budget.category}
+                <small>{formatCurrency(budget.limit)} a month</small>
+              </>
+            )}
           </Manager>
         </div>
       )}
 
-      {tab === "Add" && (
-        <form className="card narrow" onSubmit={submit}>
-          <h2>{id ? "Edit transaction" : "Add transaction"}</h2>
-          <label>Type
-            <select value={form.kind} onChange={(e) => setForm({ ...form, kind: e.target.value, category: e.target.value === "income" ? "Salary" : "Food" })}>
-              <option value="expense">Expense</option><option value="income">Income</option>
-            </select>
-          </label>
-          <label>Title<input required maxLength="100" value={form.title} onChange={set("title")} /></label>
-          <label>Amount (₹)<input required type="number" inputMode="decimal" min="0.01" step="0.01" value={form.amount} onChange={set("amount")} /></label>
-          <label>Category
-            <select value={form.category} onChange={set("category")}>
-              {(form.kind === "income" ? INCOME : CATEGORIES).map((c) => <option key={c}>{c}</option>)}
-            </select>
-          </label>
-          <label>Account
-            <select value={form.account} onChange={set("account")}>
-              <option value="">None</option>
-              {data.accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
-            </select>
-          </label>
-          <label>Date<input required type="date" max={today} value={form.date} onChange={set("date")} /></label>
-          <label>Payment method
-            <select value={form.payment_method} onChange={set("payment_method")}>
-              {METHODS.map((m) => <option key={m}>{m}</option>)}
-            </select>
-          </label>
-          <label>Description (optional)<input maxLength="500" value={form.description} onChange={set("description")} /></label>
-          <button className="primary" disabled={busy}>Save</button>
-        </form>
+      {activeTab === "Add" && isAdmin && (
+        <TransactionForm
+          editingId={editingId}
+          form={form}
+          setForm={setForm}
+          accounts={records.accounts}
+          expenseCategories={expenseCategories}
+          incomeCategories={incomeCategories}
+          methods={methods}
+          today={today}
+          busy={busy}
+          onSubmit={handleTransactionSubmit}
+        />
       )}
     </main>
   );
